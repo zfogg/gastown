@@ -49,7 +49,9 @@ Examples:
   gt done --issue gt-abc               # Explicit issue ID
   gt done --status ESCALATED           # Signal blocker, skip MR
   gt done --status DEFERRED            # Pause work, skip MR`,
-	RunE: runDone,
+	RunE:           runDone,
+	SilenceErrors:  true,
+	SilenceUsage:   true,
 }
 
 var (
