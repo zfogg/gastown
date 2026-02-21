@@ -1379,6 +1379,25 @@ func getBeadStatus(workDir, beadID string) string {
 	return issues[0].Status
 }
 
+// getBeadStatusWithTimeout gets the status of a bead with a timeout.
+// Returns empty string on timeout or error.
+func getBeadStatusWithTimeout(workDir, beadID string, timeout time.Duration) string {
+	if beadID == "" {
+		return ""
+	}
+	output, err := util.ExecWithOutputTimeout(workDir, timeout, "bd", "show", beadID, "--json")
+	if err != nil || output == "" {
+		return ""
+	}
+	var issues []struct {
+		Status string `json:"status"`
+	}
+	if err := json.Unmarshal([]byte(output), &issues); err != nil || len(issues) == 0 {
+		return ""
+	}
+	return issues[0].Status
+}
+
 // resetAbandonedBead resets a dead polecat's hooked bead so it can be re-dispatched.
 // If the bead is in "hooked" or "in_progress" status, it:
 // 1. Resets status to open
@@ -1389,13 +1408,16 @@ func resetAbandonedBead(workDir, rigName, hookBead, polecatName string, router *
 	if hookBead == "" {
 		return false
 	}
-	status := getBeadStatus(workDir, hookBead)
+
+	// Use timeout to prevent deadlock on database operations
+	const bdTimeout = 15 * time.Second
+	status := getBeadStatusWithTimeout(workDir, hookBead, bdTimeout)
 	if status != "hooked" && status != "in_progress" {
 		return false
 	}
 
-	// Reset bead status to open and clear assignee
-	if err := util.ExecRun(workDir, "bd", "update", hookBead, "--status=open", "--assignee="); err != nil {
+	// Reset bead status to open and clear assignee (with timeout protection)
+	if err := util.ExecRunTimeout(workDir, bdTimeout, "bd", "update", hookBead, "--status=open", "--assignee="); err != nil {
 		return false
 	}
 
@@ -1443,6 +1465,11 @@ type DetectOrphanedBeadsResult struct {
 // If a polecat was nuked and its directory removed, DetectZombiePolecats won't
 // see it, but the bead remains in_progress/hooked. This function scans FROM
 // beads to catch that case.
+//
+// DEADLOCK PROTECTION: bd list operations are wrapped with a 30-second timeout
+// to prevent the orphan-scan molecule from hanging indefinitely on database
+// contention or locks. If a timeout occurs, the scan is aborted early to
+// preserve system health (trading incomplete cleanup for availability).
 func DetectOrphanedBeads(workDir, rigName string, router *mail.Router) *DetectOrphanedBeadsResult {
 	result := &DetectOrphanedBeadsResult{}
 
@@ -1458,10 +1485,24 @@ func DetectOrphanedBeads(workDir, rigName string, router *mail.Router) *DetectOr
 		ID       string `json:"id"`
 		Assignee string `json:"assignee"`
 	}
+
+	// Safety limit: abort early if we've been scanning too long
+	const maxProcessingTime = 120 * time.Second // 2-minute hard limit for entire scan
+	const singleCommandTimeout = 30 * time.Second // 30-second timeout per bd command
+	startTime := time.Now()
+
 	for _, status := range []string{"in_progress", "hooked"} {
-		output, err := util.ExecWithOutput(workDir, "bd", "list", "--status="+status, "--json", "--limit=0")
+		// Check if we've exceeded total processing time
+		if time.Since(startTime) > maxProcessingTime {
+			result.Errors = append(result.Errors, fmt.Errorf("orphan scan aborted: exceeded max processing time (%v)", maxProcessingTime))
+			break
+		}
+
+		// Execute bd list with timeout protection
+		output, err := util.ExecWithOutputTimeout(workDir, singleCommandTimeout, "bd", "list", "--status="+status, "--json", "--limit=0")
 		if err != nil {
-			result.Errors = append(result.Errors, fmt.Errorf("listing %s beads: %w", status, err))
+			result.Errors = append(result.Errors, fmt.Errorf("listing %s beads (timeout: %v): %w", status, singleCommandTimeout, err))
+			// On timeout or error, continue to next scan phase rather than hang
 			continue
 		}
 		if output == "" {
@@ -1481,6 +1522,12 @@ func DetectOrphanedBeads(workDir, rigName string, router *mail.Router) *DetectOr
 	t := tmux.NewTmux()
 
 	for _, bead := range beadList {
+		// Safety check: abort if total processing time exceeded
+		if time.Since(startTime) > maxProcessingTime {
+			result.Errors = append(result.Errors, fmt.Errorf("orphan processing aborted: exceeded max time (%v) after %d orphans", maxProcessingTime, len(result.Orphans)))
+			break
+		}
+
 		if bead.Assignee == "" {
 			continue // No assignee — not a dead-polecat orphan
 		}
